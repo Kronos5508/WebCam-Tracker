@@ -25,6 +25,49 @@ except ImportError as exc:
 
 MIN_ZOOM_SCALE = 0.5
 MAX_ZOOM_SCALE = 2.5
+PARTICLE_TRANSITION_SECONDS = 3.25
+INVISIBILITY_MASK_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+FACE_INNER_MOUTH_POLYGON = (
+    78, 191, 80, 81, 82, 13, 312, 311, 310, 415,
+    308, 324, 318, 402, 317, 14, 87, 178, 88, 95,
+)
+
+
+def _unique_face_edges(connections):
+    edges = {tuple(sorted(edge)) for edge in connections}
+    return np.asarray(sorted(edges), dtype=np.int32).reshape(-1, 2)
+
+
+FACE_MAP_CONNECTIONS = (
+    (
+        _unique_face_edges(mp.solutions.face_mesh.FACEMESH_TESSELATION),
+        (70, 135, 105), 1, cv2.LINE_8,
+    ),
+    (
+        _unique_face_edges(mp.solutions.face_mesh.FACEMESH_FACE_OVAL),
+        (220, 210, 120), 2, cv2.LINE_AA,
+    ),
+    (
+        _unique_face_edges(
+            mp.solutions.face_mesh.FACEMESH_LEFT_EYE
+            | mp.solutions.face_mesh.FACEMESH_RIGHT_EYE
+            | mp.solutions.face_mesh.FACEMESH_LEFT_IRIS
+            | mp.solutions.face_mesh.FACEMESH_RIGHT_IRIS
+        ),
+        (255, 210, 70), 2, cv2.LINE_AA,
+    ),
+    (
+        _unique_face_edges(
+            mp.solutions.face_mesh.FACEMESH_LEFT_EYEBROW
+            | mp.solutions.face_mesh.FACEMESH_RIGHT_EYEBROW
+        ),
+        (50, 190, 255), 2, cv2.LINE_AA,
+    ),
+    (
+        _unique_face_edges(mp.solutions.face_mesh.FACEMESH_LIPS),
+        (180, 90, 255), 2, cv2.LINE_AA,
+    ),
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -87,7 +130,17 @@ def open_camera(camera_index: int, width: int, height: int):
     return None, None, failures
 
 
-def composite_invisible(live_frame, background_plate, person_mask):
+def expand_person_mask(person_mask):
+    """Expand confident segmentation edges to cover a narrow fringe."""
+    person_mask = np.asarray(person_mask, dtype=np.float32)
+    confident_person = (person_mask > 0.25).astype(np.uint8)
+    expanded_person = cv2.dilate(
+        confident_person, INVISIBILITY_MASK_KERNEL, iterations=1
+    ).astype(np.float32)
+    return np.maximum(person_mask, expanded_person * 0.75)
+
+
+def composite_invisible(live_frame, background_plate, person_mask, expand_mask=True):
     """Replace the segmented person with the captured background plate."""
     height, width = live_frame.shape[:2]
     if background_plate.shape[:2] != (height, width):
@@ -95,11 +148,388 @@ def composite_invisible(live_frame, background_plate, person_mask):
     if person_mask.shape[:2] != (height, width):
         person_mask = cv2.resize(person_mask, (width, height))
 
-    alpha = np.clip((person_mask.astype(np.float32) - 0.25) / 0.5, 0.0, 1.0)
+    person_mask = person_mask.astype(np.float32)
+    if expand_mask:
+        person_mask = expand_person_mask(person_mask)
+    alpha = np.clip((person_mask - 0.25) / 0.5, 0.0, 1.0)
     alpha = cv2.GaussianBlur(alpha, (0, 0), 1.2)[:, :, None]
     blended = live_frame.astype(np.float32) * (1.0 - alpha)
     blended += background_plate.astype(np.float32) * alpha
-    return np.clip(blended, 0, 255).astype(np.uint8)
+    return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+
+
+def measure_face_features(face_landmarks, frame):
+    """Measure face-relative cues; tongue visibility is only a color heuristic."""
+    points = getattr(face_landmarks, "landmark", face_landmarks)
+    if points is None or len(points) <= max(FACE_INNER_MOUTH_POLYGON):
+        return None
+
+    height, width = frame.shape[:2]
+
+    def distance(first, second):
+        return math.hypot(
+            (points[first].x - points[second].x) * width,
+            (points[first].y - points[second].y) * height,
+        )
+
+    def mean_y(indices):
+        return sum(points[index].y for index in indices) / len(indices) * height
+
+    left_eye_width = max(distance(33, 133), 1.0)
+    right_eye_width = max(distance(362, 263), 1.0)
+    left_eye_open = (
+        distance(159, 145) + distance(158, 153)
+    ) / (2.0 * left_eye_width)
+    right_eye_open = (
+        distance(386, 374) + distance(385, 380)
+    ) / (2.0 * right_eye_width)
+
+    left_brow_y = mean_y((70, 63, 105, 66, 107))
+    right_brow_y = mean_y((300, 293, 334, 296, 336))
+    left_lid_y = mean_y((159, 158, 160))
+    right_lid_y = mean_y((386, 385, 387))
+    brow_lift_left = max(0.0, (left_lid_y - left_brow_y) / left_eye_width)
+    brow_lift_right = max(0.0, (right_lid_y - right_brow_y) / right_eye_width)
+
+    mouth_width = max(distance(61, 291), 1.0)
+    mouth_open = distance(13, 14) / mouth_width
+    mouth_center_y = (points[13].y + points[14].y) * height / 2.0
+    mouth_corner_y = (points[61].y + points[291].y) * height / 2.0
+    smile_cue = (mouth_center_y - mouth_corner_y) / mouth_width
+    average_eye_open = (left_eye_open + right_eye_open) / 2.0
+
+    if mouth_open >= 0.27:
+        expression = "MOUTH OPEN"
+    elif average_eye_open < 0.10:
+        expression = "EYES CLOSED"
+    elif smile_cue >= 0.035:
+        expression = "SMILE"
+    elif smile_cue <= -0.06:
+        expression = "FROWN"
+    else:
+        expression = "NEUTRAL"
+
+    mouth_polygon = np.asarray(
+        [
+            [
+                int(round(points[index].x * width)),
+                int(round(points[index].y * height)),
+            ]
+            for index in FACE_INNER_MOUTH_POLYGON
+        ],
+        dtype=np.int32,
+    )
+    tongue_visible = False
+    tongue_outline = None
+    if mouth_open >= 0.12 and frame.ndim == 3 and frame.shape[2] >= 3:
+        mouth_center_x = (points[61].x + points[291].x) * width / 2.0
+        lower_lip_y = mean_y((14, 17, 87, 178, 317, 402, 318))
+        chin_y = points[152].y * height
+        mouth_width_pixels = max(mouth_width, 1.0)
+        extension_depth = min(
+            mouth_width_pixels * 0.75,
+            max(mouth_width_pixels * 0.45, (chin_y - lower_lip_y) * 0.65),
+        )
+        extension_top = lower_lip_y + mouth_width_pixels * 0.06
+        extension_bottom = extension_top + extension_depth
+        half_width_top = mouth_width_pixels * 0.34
+        half_width_bottom = mouth_width_pixels * 0.22
+        protrusion_polygon = np.asarray(
+            [
+                [mouth_center_x - half_width_top, extension_top],
+                [mouth_center_x + half_width_top, extension_top],
+                [mouth_center_x + half_width_bottom, extension_bottom],
+                [mouth_center_x - half_width_bottom, extension_bottom],
+            ],
+            dtype=np.int32,
+        )
+        roi_points = np.vstack((mouth_polygon, protrusion_polygon))
+        left = max(0, int(roi_points[:, 0].min()))
+        top = max(0, int(roi_points[:, 1].min()))
+        right = min(width, int(roi_points[:, 0].max()) + 1)
+        bottom = min(height, int(roi_points[:, 1].max()) + 1)
+        if right > left and bottom > top:
+            offset = np.array([left, top], dtype=np.int32)
+            local_mouth_polygon = mouth_polygon - offset
+            local_protrusion_polygon = protrusion_polygon - offset
+            crop_size = (bottom - top, right - left)
+            mouth_mask = np.zeros(crop_size, dtype=np.uint8)
+            protrusion_mask = np.zeros(crop_size, dtype=np.uint8)
+            cv2.fillPoly(mouth_mask, [local_mouth_polygon], 255)
+            cv2.fillPoly(protrusion_mask, [local_protrusion_polygon], 255)
+            mouth_area = cv2.countNonZero(mouth_mask)
+            protrusion_area = cv2.countNonZero(protrusion_mask)
+        else:
+            mouth_area = 0
+            protrusion_area = 0
+        if mouth_area:
+            hsv = cv2.cvtColor(frame[top:bottom, left:right, :3], cv2.COLOR_BGR2HSV)
+            red_low = cv2.inRange(hsv, np.array([0, 45, 45]), np.array([14, 255, 255]))
+            red_high = cv2.inRange(hsv, np.array([165, 45, 45]), np.array([180, 255, 255]))
+            warm_tissue = cv2.bitwise_or(red_low, red_high)
+            mouth_color = cv2.bitwise_and(warm_tissue, mouth_mask)
+            protrusion_color = cv2.bitwise_and(warm_tissue, protrusion_mask)
+            inside_mouth_count = cv2.countNonZero(mouth_color)
+            protrusion_count = cv2.countNonZero(protrusion_color)
+            protrusion_threshold = max(8, int(protrusion_area * 0.12))
+            tongue_visible = (
+                inside_mouth_count >= max(12, int(mouth_area * 0.10))
+                or protrusion_count >= protrusion_threshold
+            )
+            if protrusion_count >= protrusion_threshold:
+                contours, _ = cv2.findContours(
+                    protrusion_color, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                if contours:
+                    tongue_outline = max(contours, key=cv2.contourArea) + offset
+
+    return {
+        "left_eye_open": float(left_eye_open),
+        "right_eye_open": float(right_eye_open),
+        "brow_lift_left": float(brow_lift_left),
+        "brow_lift_right": float(brow_lift_right),
+        "mouth_open": float(mouth_open),
+        "smile_cue": float(smile_cue),
+        "expression": expression,
+        "tongue_visible": bool(tongue_visible),
+        "tongue_outline": tongue_outline,
+    }
+
+
+class FaceMotionState:
+    """Report smoothed frame-to-frame changes in normalized brow separation."""
+
+    def __init__(self, smoothing: float = 0.35):
+        self.smoothing = max(0.0, min(1.0, smoothing))
+        self.previous_lift = None
+        self.smoothed_delta = 0.0
+
+    def update(self, features):
+        if not features:
+            self.previous_lift = None
+            self.smoothed_delta = 0.0
+            return "NO FACE"
+
+        current_lift = (
+            features["brow_lift_left"] + features["brow_lift_right"]
+        ) / 2.0
+        if self.previous_lift is not None:
+            delta = current_lift - self.previous_lift
+            self.smoothed_delta = (
+                (1.0 - self.smoothing) * self.smoothed_delta
+                + self.smoothing * delta
+            )
+        self.previous_lift = current_lift
+
+        if self.smoothed_delta > 0.006:
+            return "RISING"
+        if self.smoothed_delta < -0.006:
+            return "LOWERING"
+        return "STEADY"
+
+
+def draw_face_map(frame, face_landmarks):
+    """Draw a deduplicated thin mesh and stronger outlines around key features."""
+    height, width = frame.shape[:2]
+    points = getattr(face_landmarks, "landmark", face_landmarks)
+    coordinates = np.asarray(
+        [
+            [int(round(point.x * width)), int(round(point.y * height))]
+            for point in points
+        ],
+        dtype=np.int32,
+    )
+    for edges, color, thickness, line_type in FACE_MAP_CONNECTIONS:
+        cv2.polylines(
+            frame, coordinates[edges], False, color, thickness, line_type
+        )
+
+
+def draw_tongue_outline(frame, face_features):
+    """Highlight a color-detected tongue protrusion; this is not a mesh."""
+    if face_features and face_features.get("tongue_outline") is not None:
+        cv2.drawContours(
+            frame,
+            [face_features["tongue_outline"]],
+            -1,
+            (80, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+
+class ParticleDissolve:
+    """Reveal the background through a left-to-right dissolve and drifting dust."""
+
+    def __init__(self, person_mask, seed=None):
+        mask = np.asarray(person_mask, dtype=np.float32)
+        if mask.ndim == 3:
+            mask = mask[:, :, 0]
+        if mask.ndim != 2:
+            raise ValueError("person_mask must be a two-dimensional image mask")
+
+        self.height, self.width = mask.shape
+        rng = np.random.default_rng(seed)
+        noise = rng.random(mask.shape, dtype=np.float32)
+        ys, xs = np.where(mask > 0.45)
+        if len(xs) == 0:
+            horizontal_progress = np.linspace(
+                0.0, 1.0, self.width, dtype=np.float32
+            )[None, :]
+            self.dissolve_thresholds = np.clip(
+                horizontal_progress * 0.72 + noise * 0.28, 0.0, 1.0
+            )
+            self.particle_x = np.empty(0, dtype=np.float32)
+            self.particle_y = np.empty(0, dtype=np.float32)
+            self.particle_start = np.empty(0, dtype=np.float32)
+            self.drift_left = np.empty(0, dtype=np.float32)
+            self.drift_y = np.empty(0, dtype=np.float32)
+            self.radii = np.empty(0, dtype=np.int32)
+            self.colors = np.empty((0, 3), dtype=np.uint8)
+            self.particle_offsets = {}
+            self.subject_box = (0, 0, self.width, self.height)
+            return
+
+        subject_left = int(xs.min())
+        subject_span = max(1, int(xs.max()) - subject_left)
+        horizontal_progress = np.clip(
+            (np.arange(self.width, dtype=np.float32) - subject_left) / subject_span,
+            0.0,
+            1.0,
+        )[None, :]
+        self.dissolve_thresholds = np.clip(
+            horizontal_progress * 0.72 + noise * 0.28, 0.0, 1.0
+        )
+
+        particle_count = min(1000, max(180, len(xs) // 100))
+        selected = rng.choice(len(xs), size=particle_count, replace=len(xs) < particle_count)
+        source_x = xs[selected]
+        source_y = ys[selected]
+        self.particle_x = source_x.astype(np.float32)
+        self.particle_y = source_y.astype(np.float32)
+        self.particle_start = self.dissolve_thresholds[source_y, source_x]
+        subject_width = max(1, int(xs.max()) - subject_left + 1)
+        self.drift_left = rng.uniform(
+            max(4.0, subject_width * 0.08), max(5.0, subject_width * 0.42), particle_count
+        ).astype(np.float32)
+        self.drift_y = rng.normal(
+            -self.height * 0.025, max(2.0, self.height * 0.07), particle_count
+        ).astype(np.float32)
+        self.radii = rng.choice(
+            np.array([1, 1, 1, 2, 2, 3], dtype=np.int32), particle_count
+        ) * max(1, int(round(self.width / 1280)))
+        self.colors = rng.integers(10, 78, size=(particle_count, 3), dtype=np.uint8)
+        self.particle_offsets = {}
+        for radius in np.unique(self.radii):
+            self.particle_offsets[int(radius)] = np.asarray(
+                [
+                    (dx, dy)
+                    for dy in range(-int(radius), int(radius) + 1)
+                    for dx in range(-int(radius), int(radius) + 1)
+                    if dx * dx + dy * dy <= int(radius) * int(radius)
+                ],
+                dtype=np.int32,
+            )
+        mask_margin = 5
+        self.subject_box = (
+            max(0, int(xs.min()) - mask_margin),
+            max(0, int(ys.min()) - mask_margin),
+            min(self.width, int(xs.max()) + mask_margin + 1),
+            min(self.height, int(ys.max()) + mask_margin + 1),
+        )
+
+    def render(self, live_frame, background_plate, person_mask, progress: float):
+        """Render a normalized transition frame; endpoints remain exact and testable."""
+        if live_frame.shape[:2] != (self.height, self.width):
+            raise ValueError("live_frame dimensions must match the initialized mask")
+
+        linear_progress = float(np.clip(progress, 0.0, 1.0))
+        if linear_progress <= 0.0:
+            return live_frame.copy()
+
+        mask = np.asarray(person_mask, dtype=np.float32)
+        if mask.ndim == 3:
+            mask = mask[:, :, 0]
+        if mask.shape != (self.height, self.width):
+            mask = cv2.resize(mask, (self.width, self.height))
+        mask = np.clip(mask, 0.0, 1.0)
+
+        if linear_progress >= 1.0:
+            return composite_invisible(live_frame, background_plate, mask)
+
+        progress = linear_progress * linear_progress * (3.0 - 2.0 * linear_progress)
+
+        if background_plate.shape[:2] != (self.height, self.width):
+            background_plate = cv2.resize(background_plate, (self.width, self.height))
+
+        box_left, box_top, box_right, box_bottom = self.subject_box
+        region = (slice(box_top, box_bottom), slice(box_left, box_right))
+        dissolve_fraction = np.clip(
+            (
+                progress
+                - self.dissolve_thresholds[region]
+                + 0.025
+            )
+            / 0.05,
+            0.0,
+            1.0,
+        )
+        # Keep the early breakup directional; ramp the last silhouette away near the tail.
+        fade_floor = min(1.0, 2.0 * progress**3)
+        dissolve_fraction = np.maximum(dissolve_fraction, fade_floor)
+        mask = expand_person_mask(mask)
+        mask_region = mask[region]
+        output = live_frame.copy()
+        output[region] = composite_invisible(
+            live_frame[region],
+            background_plate[region],
+            mask_region * dissolve_fraction,
+            expand_mask=False,
+        )
+
+        active_particles = np.flatnonzero(self.particle_start < progress)
+        if active_particles.size == 0:
+            return output
+
+        phase = np.clip(
+            (progress - self.particle_start[active_particles])
+            / np.maximum(1e-6, 1.0 - self.particle_start[active_particles]),
+            0.0,
+            1.0,
+        )
+        positions_x = np.rint(
+            self.particle_x[active_particles] - self.drift_left[active_particles] * phase
+        ).astype(np.int32)
+        positions_y = np.rint(
+            self.particle_y[active_particles] + self.drift_y[active_particles] * phase
+        ).astype(np.int32)
+
+        active_radii = self.radii[active_particles]
+        particle_opacity = 0.85 * (1.0 - 0.55 * progress)
+        for radius, offsets in self.particle_offsets.items():
+            group_positions = np.flatnonzero(active_radii == radius)
+            if group_positions.size == 0:
+                continue
+            particle_indices = active_particles[group_positions]
+            centers_x = positions_x[group_positions]
+            centers_y = positions_y[group_positions]
+            pixels_x = (centers_x[:, None] + offsets[None, :, 0]).reshape(-1)
+            pixels_y = (centers_y[:, None] + offsets[None, :, 1]).reshape(-1)
+            colors = np.repeat(self.colors[particle_indices], len(offsets), axis=0)
+            in_bounds = (
+                (pixels_x >= 0) & (pixels_x < self.width)
+                & (pixels_y >= 0) & (pixels_y < self.height)
+            )
+            pixels_x = pixels_x[in_bounds]
+            pixels_y = pixels_y[in_bounds]
+            old_pixels = output[pixels_y, pixels_x].astype(np.float32)
+            output[pixels_y, pixels_x] = np.clip(
+                old_pixels * (1.0 - particle_opacity)
+                + colors[in_bounds].astype(np.float32) * particle_opacity,
+                0,
+                255,
+            ).astype(np.uint8)
+        return output
 
 
 def calculate_zoom_scale(reference_distance: float, current_distance: float) -> float:
@@ -396,6 +826,8 @@ def main() -> int:
     fps = 0.0
     effect_state = PeaceTriggeredInvisibility()
     zoom_state = TwoHandZoomState()
+    face_motion = FaceMotionState()
+    particle_dissolve = None
 
     try:
         background_plate, first_frame, calibration_error = capture_background(
@@ -445,6 +877,14 @@ def main() -> int:
                     rgb.flags.writeable = True
 
                     face_found = bool(face_result.multi_face_landmarks)
+                    face_landmarks = (
+                        face_result.multi_face_landmarks[0] if face_found else None
+                    )
+                    face_features = (
+                        measure_face_features(face_landmarks, frame)
+                        if face_landmarks is not None else None
+                    )
+                    brow_motion = face_motion.update(face_features)
                     detected_hands = hand_result.multi_hand_landmarks or []
                     hands_found = len(detected_hands)
 
@@ -467,24 +907,30 @@ def main() -> int:
                         print("Five-second invisibility effect complete; closing the tracker.")
                         break
 
+                    is_dissolving = False
                     if effect_active:
                         segmentation_result = person_segmenter.process(rgb)
-                        output_frame = composite_invisible(
-                            frame, background_plate, segmentation_result.segmentation_mask
-                        )
+                        person_mask = segmentation_result.segmentation_mask
+                        dissolve_elapsed = now - effect_state.activated_at
+                        if dissolve_elapsed < PARTICLE_TRANSITION_SECONDS:
+                            if particle_dissolve is None:
+                                particle_dissolve = ParticleDissolve(person_mask)
+                            output_frame = particle_dissolve.render(
+                                frame,
+                                background_plate,
+                                person_mask,
+                                dissolve_elapsed / PARTICLE_TRANSITION_SECONDS,
+                            )
+                            is_dissolving = True
+                        else:
+                            output_frame = composite_invisible(
+                                frame, background_plate, person_mask
+                            )
                     else:
                         output_frame = frame.copy()
-                        if face_result.multi_face_landmarks:
-                            for landmarks in face_result.multi_face_landmarks:
-                                mp_draw.draw_landmarks(
-                                    image=output_frame,
-                                    landmark_list=landmarks,
-                                    connections=mp_face_mesh.FACEMESH_CONTOURS,
-                                    landmark_drawing_spec=None,
-                                    connection_drawing_spec=mp_draw.DrawingSpec(
-                                        color=(80, 220, 130), thickness=1, circle_radius=1
-                                    ),
-                                )
+                        if face_landmarks is not None:
+                            draw_face_map(output_frame, face_landmarks)
+                            draw_tongue_outline(output_frame, face_features)
                         for index, landmarks in enumerate(detected_hands):
                             mp_draw.draw_landmarks(
                                 image=output_frame,
@@ -513,17 +959,51 @@ def main() -> int:
                     fps = instant_fps if fps == 0 else (0.9 * fps + 0.1 * instant_fps)
                     previous_time = now
 
-                    cv2.rectangle(output_frame, (10, 10), (555, 158), (20, 20, 20), -1)
-                    mode_text = "INVISIBILITY ON" if effect_active else "VISIBLE PREVIEW"
+                    cv2.rectangle(output_frame, (10, 10), (760, 224), (20, 20, 20), -1)
+                    mode_text = (
+                        "DISSOLVING..." if is_dissolving else
+                        "INVISIBILITY ON" if effect_active else "VISIBLE PREVIEW"
+                    )
                     cv2.putText(output_frame, mode_text, (22, 38),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.68,
+                                (100, 190, 255) if is_dissolving else
                                 (100, 240, 150) if effect_active else (235, 235, 235),
                                 2, cv2.LINE_AA)
                     cv2.putText(output_frame, f"Face: {'tracked' if face_found else 'not found'}  Hands: {hands_found}  FPS: {fps:.1f}",
                                 (22, 68), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                                 (235, 235, 235), 2, cv2.LINE_AA)
+                    if face_features:
+                        eye_brow_text = (
+                            f"Eyes L/R {face_features['left_eye_open']:.2f}/"
+                            f"{face_features['right_eye_open']:.2f}  "
+                            f"Brow gap {face_features['brow_lift_left']:.2f}/"
+                            f"{face_features['brow_lift_right']:.2f}"
+                        )
+                        expression_text = (
+                            f"{face_features['expression']}  "
+                            f"Mouth {face_features['mouth_open']:.2f}  "
+                            f"Brows {brow_motion}"
+                        )
+                        tongue_text = (
+                            "Tongue color cue: visible (estimate)"
+                            if face_features["tongue_visible"]
+                            else "Tongue color cue: not detected (estimate)"
+                        )
+                    else:
+                        eye_brow_text = "Eyes / brows / mouth: no face landmarks"
+                        expression_text = f"Expression: --  Brows: {brow_motion}"
+                        tongue_text = "Tongue color cue: unavailable"
+                    cv2.putText(output_frame, eye_brow_text, (22, 96),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.52,
+                                (120, 235, 200), 1, cv2.LINE_AA)
+                    cv2.putText(output_frame, expression_text, (22, 124),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.52,
+                                (120, 220, 255), 1, cv2.LINE_AA)
+                    cv2.putText(output_frame, tongue_text, (22, 152),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                                (190, 175, 255), 1, cv2.LINE_AA)
                     cv2.putText(output_frame, f"Zoom {zoom_scale:.2f}x  |  farther apart = out, closer = in",
-                                (22, 96), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                                (22, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                                 (255, 220, 120), 2, cv2.LINE_AA)
                     if effect_active:
                         quit_text = f"Closing in {effect_state.remaining_seconds(now):.1f}s"
@@ -532,8 +1012,8 @@ def main() -> int:
                         hold_remaining = max(0.0, effect_state.trigger_hold_seconds - held)
                         quit_text = f"Hold peace sign to activate: {hold_remaining:.1f}s"
                     else:
-                        quit_text = "Peace sign: invisible for 5 seconds, then quit"
-                    cv2.putText(output_frame, quit_text, (22, 120),
+                        quit_text = "Peace sign: dust dissolve, then invisible + quit"
+                    cv2.putText(output_frame, quit_text, (22, 207),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 235, 235), 1, cv2.LINE_AA)
 
                     cv2.imshow(window_name, output_frame)

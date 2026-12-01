@@ -1,7 +1,7 @@
 # Spec: `peace-sign-exit`
 
 ## Objective
-Let the user trigger invisibility by holding a peace/V sign with one hand. Recognize extended index and middle fingers with ring and pinky folded; require a brief stable hold to reduce accidental activation. The trigger starts the invisible effect and a five-second countdown; after five seconds the app exits and releases camera resources. There is no automatic exit timer before the gesture.
+Let the user trigger invisibility by holding a peace/V sign with one hand. Recognize extended index and middle fingers with ring and pinky folded; require a brief stable hold to reduce accidental activation. The trigger starts a smooth 3.25-second dark-particle breakup into invisibility and a five-second countdown; the breakup is part of that window, after which the app exits and releases camera resources. There is no automatic exit timer before the gesture.
 
 ## Tech Stack
 Python, OpenCV, and MediaPipe Hands; no added package.
@@ -30,7 +30,7 @@ Build synthetic 21-landmark hands and assert a V pose is accepted while a fist a
 
 ## Success Criteria
 - A single-hand V/peace pose is detected only when index and middle are extended and ring and pinky are folded.
-- A stable hold activates invisibility; the program remains active for five seconds and then exits cleanly.
+- A stable hold activates the 3.25-second particle-to-invisibility transition; the program remains active for five seconds total from activation and then exits cleanly.
 - Without the peace-sign trigger, the preview remains visible and does not auto-exit.
 
 ## Open Questions
